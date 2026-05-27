@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { Composio } from "@composio/core";
 import type { UnifiedItem } from "@/lib/types";
+import { resolveGoogleTasksToolSlugs } from "@/lib/composio-google-tasks";
 
 export async function POST(request: Request) {
   try {
@@ -71,30 +72,97 @@ export async function POST(request: Request) {
         if (acc.provider === "google" && acc.services.includes("task")) {
           try {
             console.log(`Syncing Google Tasks for ${email}`);
-            const result = await composio.tools.execute("GOOGLETASKS_GET_ALL_TASKS", {
-              userId: email,
-              dangerouslySkipVersionCheck: true
-            });
+            const { listTaskSlug, listTaskListsSlug, availableToolSlugs, toolkitVersion } = await resolveGoogleTasksToolSlugs(composio);
 
-            if (result.successful && result.data) {
-              const tasks = (result.data.items as any[]) || (result.data.tasks as any[]) || [];
-              tasks.forEach((task) => {
-                unifiedItems.push({
-                  id: task.id || `g-task-${Math.random()}`,
-                  accountId: acc.id,
-                  provider: "google",
-                  kind: "task",
-                  title: task.title || "Untitled Task",
-                  notes: task.notes || "",
-                  dueAt: task.due || "",
-                  completedAt: task.completed || null,
-                  status: task.status === "completed" ? "completed" : "pending"
-                });
-              });
+            if (!listTaskSlug) {
+              console.warn(
+                `[Sync Warning] No Google Tasks list tool found for ${email}. Available slugs: ${availableToolSlugs.join(", ") || "none"}`
+              );
+              return;
             }
+
+            console.log(`[Google Tasks] Using tool: ${listTaskSlug}, taskLists tool: ${listTaskListsSlug || "none"}`);
+
+            // ── Step 1: Get all task list IDs ──
+            let taskListIds: string[] = [];
+
+            if (listTaskListsSlug) {
+              const listsResult = await composio.tools.execute(listTaskListsSlug, {
+                userId: email,
+                arguments: {},
+                dangerouslySkipVersionCheck: true
+              });
+              console.log(`[Google Tasks] Task lists result:`, JSON.stringify(listsResult, null, 2).slice(0, 1000));
+              if (listsResult.successful && listsResult.data) {
+                const lists: any[] = Array.isArray(listsResult.data)
+                  ? listsResult.data
+                  : Array.isArray(listsResult.data.items)
+                    ? listsResult.data.items
+                    : [];
+                taskListIds = lists.map((l: any) => l.id).filter(Boolean);
+              }
+            }
+
+            // Only fall back to @default if no real list IDs were discovered
+            // (avoids fetching the same list twice)
+            if (taskListIds.length === 0) taskListIds.push("@default");
+            console.log(`[Google Tasks] Fetching from task lists:`, taskListIds);
+
+            // ── Step 2: Fetch tasks from each list, dedup by task ID ──
+            const seenTaskIds = new Set<string>();
+            const pushTask = (task: any) => {
+              if (task.deleted === true || !task.title) return;
+              const taskId = task.id || `g-task-${Math.random()}`;
+              if (seenTaskIds.has(taskId)) return; // skip duplicates across lists
+              seenTaskIds.add(taskId);
+              // Google Tasks status is 'needsAction' or 'completed'
+              const isDone = task.status === "completed";
+              unifiedItems.push({
+                id: taskId,
+                accountId: acc.id,
+                provider: "google",
+                kind: "task",
+                title: task.title,
+                notes: task.notes || "",
+                dueAt: task.due || new Date().toISOString(),
+                completedAt: task.completed || null,
+                status: isDone ? "completed" : "pending"
+              });
+            };
+
+            for (const taskListId of taskListIds) {
+              try {
+                const result = await composio.tools.execute(listTaskSlug, {
+                  userId: email,
+                  arguments: { tasklistId: taskListId },
+                  dangerouslySkipVersionCheck: true
+                });
+
+                console.log(`[Google Tasks] List "${taskListId}" result:`, JSON.stringify(result, null, 2).slice(0, 1000));
+
+                if (!result.successful || !result.data) {
+                  console.warn(`[Google Tasks] List "${taskListId}" not successful:`, result.error);
+                  continue;
+                }
+
+                const raw = result.data;
+                if (Array.isArray(raw)) {
+                  raw.forEach(pushTask);
+                } else if (Array.isArray(raw.items)) {
+                  raw.items.forEach(pushTask);
+                } else if (Array.isArray(raw.tasks)) {
+                  raw.tasks.forEach(pushTask);
+                }
+              } catch (listErr: any) {
+                console.warn(`[Google Tasks] Error fetching list "${taskListId}":`, listErr?.message ?? listErr);
+              }
+            }
+
+            console.log(`[Google Tasks] Total tasks pushed for ${email}: ${unifiedItems.filter(i => i.provider === "google" && i.kind === "task").length}`);
+
           } catch (err: any) {
             if (err.code === "TS-SDK::TOOL_NOT_FOUND") {
-              console.warn(`[Sync Warning] GOOGLETASKS_GET_ALL_TASKS is not enabled/configured in your Composio dashboard for ${email}.`);
+              console.warn(`[Sync Warning] Google Tasks list tool is not enabled/configured in your Composio dashboard for ${email}.`);
             } else {
               console.error(`Error syncing Google Tasks for ${email}:`, err);
             }

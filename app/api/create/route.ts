@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { Composio } from "@composio/core";
+import { resolveGoogleTasksToolSlugs } from "@/lib/composio-google-tasks";
 
 export async function POST(request: Request) {
   try {
@@ -58,10 +59,45 @@ export async function POST(request: Request) {
     if (provider === "google" && kind === "task") {
       console.log(`Creating Google Task for ${email}`);
       try {
-        // Attempt using standard GOOGLETASKS_CREATE_TASK slug
-        const result = await composio.tools.execute("GOOGLETASKS_CREATE_TASK", {
+        const { createTaskSlug, availableToolSlugs, listTaskListsSlug } = await resolveGoogleTasksToolSlugs(composio);
+        if (!createTaskSlug) {
+          return NextResponse.json(
+            {
+              error: `No Google Tasks create tool found. Available: ${availableToolSlugs.join(", ") || "none"}`,
+              code: "TOOL_NOT_FOUND"
+            },
+            { status: 404 }
+          );
+        }
+
+        // Resolve the real tasklist ID (task must go into a specific list)
+        let tasklistId = "@default";
+        if (listTaskListsSlug) {
+          try {
+            const listsResult = await composio.tools.execute(listTaskListsSlug, {
+              userId: email,
+              arguments: {},
+              dangerouslySkipVersionCheck: true
+            });
+            if (listsResult.successful && listsResult.data) {
+              const lists: any[] = Array.isArray(listsResult.data)
+                ? listsResult.data
+                : Array.isArray(listsResult.data.items)
+                  ? listsResult.data.items
+                  : [];
+              if (lists.length > 0) tasklistId = lists[0].id;
+            }
+          } catch {
+            // stick with @default
+          }
+        }
+
+        console.log(`[Create] Using tool=${createTaskSlug}, tasklist_id=${tasklistId}`);
+
+        const result = await composio.tools.execute(createTaskSlug, {
           userId: email,
           arguments: {
+            tasklist_id: tasklistId,
             title: title,
             notes: notes || "",
             due: dueAt || ""
@@ -69,8 +105,12 @@ export async function POST(request: Request) {
           dangerouslySkipVersionCheck: true
         });
 
+        console.log(`[Create] Google Task result:`, JSON.stringify(result, null, 2).slice(0, 600));
+
         if (result.successful) {
-          const task = result.data as any;
+          // The create response nests the task: result.data.task or result.data directly
+          const raw = result.data as any;
+          const task = raw?.task ?? raw;
           return NextResponse.json({
             success: true,
             item: {
@@ -79,8 +119,8 @@ export async function POST(request: Request) {
               provider: "google",
               kind: "task",
               title: task.title || title,
-              notes: task.notes || notes,
-              dueAt: task.due || dueAt,
+              notes: task.notes || notes || "",
+              dueAt: task.due || dueAt || new Date().toISOString(),
               completedAt: null,
               status: "pending"
             }
@@ -91,13 +131,14 @@ export async function POST(request: Request) {
       } catch (err: any) {
         if (err.code === "TS-SDK::TOOL_NOT_FOUND" || err.message?.includes("not found")) {
           return NextResponse.json({
-            error: "Google Tasks creation tool is not enabled or configured in your Composio workspace dashboard. Please enable it to create tasks.",
+            error: "Google Tasks creation tool is not enabled or configured in your Composio workspace dashboard.",
             code: "TOOL_NOT_FOUND"
           }, { status: 404 });
         }
         throw err;
       }
     }
+
 
     // Outlook Calendar
     if (provider === "microsoft" && kind === "event") {

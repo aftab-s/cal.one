@@ -119,6 +119,17 @@ function createDraftFromItem(item: UnifiedItem): EditorDraft {
   };
 }
 
+function getItemStorageKey(item: UnifiedItem) {
+  return `${item.provider}:${item.kind}:${item.id}`;
+}
+
+function mergeItems(existing: UnifiedItem[], incoming: UnifiedItem[]) {
+  const merged = new Map<string, UnifiedItem>();
+  existing.forEach((item) => merged.set(getItemStorageKey(item), item));
+  incoming.forEach((item) => merged.set(getItemStorageKey(item), item));
+  return Array.from(merged.values());
+}
+
 /* ─── Icons (inline SVG) ─── */
 
 function SunIcon() {
@@ -161,6 +172,7 @@ function CloseIcon() {
 export function ProductivityHub() {
   const [accounts, setAccounts] = useState<ConnectedAccount[]>([]);
   const [items, setItems] = useState<UnifiedItem[]>([]);
+  const [itemsLoaded, setItemsLoaded] = useState(false);
   const [view, setView] = useState<DashboardView>("today");
   const [accountFilter, setAccountFilter] = useState<AccountFilter>("all");
   const [providerFilter, setProviderFilter] = useState<"all" | "google" | "microsoft">("all");
@@ -175,6 +187,62 @@ export function ProductivityHub() {
   const [isPending, startTransition] = useTransition();
   const [syncing, setSyncing] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [updating, setUpdating] = useState(false);
+  const [apiError, setApiError] = useState<string | null>(null);
+  const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
+
+  // ── AI state ──────────────────────────────────────────────────────
+  const [aiPanelOpen, setAiPanelOpen] = useState(false);
+  const [aiMode, setAiMode] = useState<"briefing" | "overdue-recovery">("briefing");
+  const [aiContent, setAiContent] = useState("");
+  const [aiLoading, setAiLoading] = useState(false);
+  const [taskTipId, setTaskTipId] = useState<string | null>(null);
+  const [taskTipContent, setTaskTipContent] = useState<Record<string, string>>({});
+  const [taskTipLoading, setTaskTipLoading] = useState<Record<string, boolean>>({}); 
+
+  /* ─── Auto-dismiss API errors ─── */
+  useEffect(() => {
+    if (!apiError) return;
+    const t = setTimeout(() => setApiError(null), 5000);
+    return () => clearTimeout(t);
+  }, [apiError]);
+
+  /* ─── AI streaming fetch ─── */
+  const fetchAi = useCallback(async (mode: "briefing" | "overdue-recovery" | "task-tips", taskId?: string) => {
+    const isPanel = mode !== "task-tips";
+    if (isPanel) { setAiContent(""); setAiLoading(true); }
+    else { setTaskTipLoading((c) => ({ ...c, [taskId!]: true })); }
+
+    try {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const res = await fetch("/api/ai", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, items, taskId, date: selectedDate, timezone: tz })
+      });
+      if (!res.ok || !res.body) throw new Error("AI request failed");
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let accumulated = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const chunk = decoder.decode(value, { stream: true });
+        accumulated += chunk;
+        if (isPanel) setAiContent(accumulated);
+        else setTaskTipContent((c) => ({ ...c, [taskId!]: accumulated }));
+      }
+    } catch (err) {
+      const msg = "\n\n_AI unavailable — check your GROQ_API_KEY._";
+      if (isPanel) setAiContent(msg);
+      else setTaskTipContent((c) => ({ ...c, [taskId!]: msg }));
+    } finally {
+      if (isPanel) setAiLoading(false);
+      else setTaskTipLoading((c) => ({ ...c, [taskId!]: false }));
+    }
+  }, [items, selectedDate]);
 
   const deferredQuery = useDeferredValue(query);
   const connectedAccounts = accounts.filter((a) => a.connected);
@@ -240,6 +308,24 @@ export function ProductivityHub() {
     }
   }, []);
 
+  /* ─── Load saved items on mount ─── */
+  useEffect(() => {
+    const savedItems = window.localStorage.getItem("cal.one-items");
+    if (!savedItems) {
+      setItemsLoaded(true);
+      return;
+    }
+
+    try {
+      const parsedItems = JSON.parse(savedItems) as UnifiedItem[];
+      setItems(parsedItems);
+    } catch (e) {
+      console.error("Failed to parse saved items:", e);
+    } finally {
+      setItemsLoaded(true);
+    }
+  }, []);
+
   /* ─── Save accounts when updated ─── */
   useEffect(() => {
     if (accounts.length > 0) {
@@ -247,10 +333,16 @@ export function ProductivityHub() {
     }
   }, [accounts]);
 
+  /* ─── Save items when updated ─── */
+  useEffect(() => {
+    if (!itemsLoaded) return;
+    window.localStorage.setItem("cal.one-items", JSON.stringify(items));
+  }, [items, itemsLoaded]);
+
   /* ─── Sync items ─── */
   const syncRealData = useCallback(async (activeAccounts: ConnectedAccount[]) => {
     if (activeAccounts.length === 0) {
-      setItems(createMockItems());
+      setItems((current) => (current.length > 0 ? current : createMockItems()));
       return;
     }
     setSyncing(true);
@@ -262,7 +354,7 @@ export function ProductivityHub() {
       });
       const data = await response.json();
       if (response.ok && data.items) {
-        setItems(data.items);
+        setItems((current) => mergeItems(current, data.items));
       }
     } catch (err) {
       console.error("Failed to sync items:", err);
@@ -281,7 +373,7 @@ export function ProductivityHub() {
     if (connected.length > 0) {
       syncRealData(connected);
     } else {
-      setItems(createMockItems());
+      setItems((current) => (current.length > 0 ? current : createMockItems()));
     }
   }, [accounts, syncRealData]);
 
@@ -330,7 +422,8 @@ export function ProductivityHub() {
       const haystack = `${item.title} ${item.notes} ${item.location ?? ""} ${providerMeta[item.provider].label}`.toLowerCase();
       if (deferredQuery && !haystack.includes(deferredQuery.toLowerCase())) return false;
       const momentValue = getItemMoment(item);
-      if (!momentValue) return false;
+      // Tasks with no due date are always shown (undated pending tasks)
+      if (!momentValue) return item.kind === "task";
       const moment = parseISO(momentValue);
       if (view === "today") {
         return item.kind === "task"
@@ -412,11 +505,50 @@ export function ProductivityHub() {
     };
 
     if (editingId) {
-      // Edits are local-only for now
+      // Optimistic local update
+      const prevItem = items.find((i) => i.id === editingId);
       startTransition(() => {
         setItems((cur) => cur.map((i) => (i.id === editingId ? { ...i, ...nextItem } : i)));
         closeEditor();
       });
+
+      if (!account.email) return;
+      setUpdating(true);
+      setApiError(null);
+      try {
+        const response = await fetch("/api/update", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            itemId: editingId,
+            accountId: account.id,
+            provider: account.provider,
+            kind: draft.kind,
+            email: account.email,
+            title: draft.title.trim(),
+            notes: draft.notes.trim(),
+            startsAt: draft.kind === "event" ? fromInputValue(draft.startsAt) : undefined,
+            endsAt: draft.kind === "event" ? fromInputValue(draft.endsAt) : undefined,
+            dueAt: draft.kind === "task" ? fromInputValue(draft.dueAt) : undefined,
+            location: draft.kind === "event" && draft.location.trim() ? draft.location.trim() : undefined,
+            status: nextItem.status
+          })
+        });
+        const data = await response.json();
+        if (response.ok && data.success && data.item && !data.localOnly) {
+          // Merge server-confirmed fields (e.g. updated timestamps)
+          setItems((cur) => cur.map((i) => (i.id === editingId ? { ...i, ...data.item } : i)));
+        } else if (!response.ok) {
+          // Roll back on hard failure
+          if (prevItem) setItems((cur) => cur.map((i) => (i.id === editingId ? prevItem : i)));
+          setApiError(data.error || "Failed to update — changes reverted");
+        }
+      } catch (err) {
+        if (prevItem) setItems((cur) => cur.map((i) => (i.id === editingId ? prevItem : i)));
+        setApiError("Network error — changes reverted");
+      } finally {
+        setUpdating(false);
+      }
       return;
     }
 
@@ -469,7 +601,12 @@ export function ProductivityHub() {
     }
   }
 
-  function completeItem(id: string) {
+  async function completeItem(id: string) {
+    const item = items.find((i) => i.id === id);
+    if (!item) return;
+    const account = accounts.find((a) => a.id === item.accountId);
+
+    // Optimistic update
     startTransition(() => {
       setItems((cur) =>
         cur.map((i) =>
@@ -477,39 +614,117 @@ export function ProductivityHub() {
         )
       );
     });
-  }
 
-  function rescheduleItem(id: string) {
-    startTransition(() => {
-      setItems((cur) =>
-        cur.map((item) => {
-          if (item.id !== id) return item;
-          if (item.kind === "event" && item.startsAt && item.endsAt) {
-            return {
-              ...item,
-              startsAt: addDays(parseISO(item.startsAt), 1).toISOString(),
-              endsAt: addDays(parseISO(item.endsAt), 1).toISOString(),
-              reminderAt: item.reminderAt ? addDays(parseISO(item.reminderAt), 1).toISOString() : undefined
-            };
-          }
-          if (item.kind === "task" && item.dueAt) {
-            return {
-              ...item,
-              dueAt: addDays(parseISO(item.dueAt), 1).toISOString(),
-              reminderAt: item.reminderAt ? addDays(parseISO(item.reminderAt), 1).toISOString() : undefined,
-              status: "pending"
-            };
-          }
-          return item;
+    if (!account?.email) return;
+    try {
+      await fetch("/api/update", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          itemId: id,
+          accountId: item.accountId,
+          provider: item.provider,
+          kind: item.kind,
+          email: account.email,
+          title: item.title,
+          notes: item.notes,
+          dueAt: item.dueAt,
+          status: "completed"
         })
-      );
-    });
+      });
+    } catch (err) {
+      console.warn("[Complete] Sync failed (local state preserved):", err);
+    }
   }
 
-  function deleteItem(id: string) {
+  async function rescheduleItem(id: string) {
+    const item = items.find((i) => i.id === id);
+    if (!item) return;
+    const account = accounts.find((a) => a.id === item.accountId);
+
+    // Compute the rescheduled item first
+    let rescheduled = item;
+    if (item.kind === "event" && item.startsAt && item.endsAt) {
+      rescheduled = {
+        ...item,
+        startsAt: addDays(parseISO(item.startsAt), 1).toISOString(),
+        endsAt: addDays(parseISO(item.endsAt), 1).toISOString(),
+        reminderAt: item.reminderAt ? addDays(parseISO(item.reminderAt), 1).toISOString() : undefined
+      };
+    } else if (item.kind === "task" && item.dueAt) {
+      rescheduled = {
+        ...item,
+        dueAt: addDays(parseISO(item.dueAt), 1).toISOString(),
+        reminderAt: item.reminderAt ? addDays(parseISO(item.reminderAt), 1).toISOString() : undefined,
+        status: "pending"
+      };
+    }
+
+    // Optimistic local update
+    startTransition(() => {
+      setItems((cur) => cur.map((i) => (i.id === id ? rescheduled : i)));
+    });
+
+    // Sync new date to provider so it survives a refresh
+    if (!account?.email) return;
+    try {
+      await fetch("/api/update", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          itemId: id,
+          accountId: rescheduled.accountId,
+          provider: rescheduled.provider,
+          kind: rescheduled.kind,
+          email: account.email,
+          title: rescheduled.title,
+          notes: rescheduled.notes,
+          startsAt: rescheduled.startsAt,
+          endsAt: rescheduled.endsAt,
+          dueAt: rescheduled.dueAt,
+          status: rescheduled.status
+        })
+      });
+    } catch (err) {
+      console.warn("[Reschedule] Sync failed (local state preserved):", err);
+    }
+  }
+
+
+  async function deleteItem(id: string) {
+    const item = items.find((i) => i.id === id);
+    const account = item ? accounts.find((a) => a.id === item.accountId) : undefined;
+
+    // Optimistic remove
     startTransition(() => {
       setItems((cur) => cur.filter((i) => i.id !== id));
     });
+
+    if (!item || !account?.email) return;
+    setApiError(null);
+    try {
+      const response = await fetch("/api/delete", {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          itemId: id,
+          accountId: item.accountId,
+          provider: item.provider,
+          kind: item.kind,
+          email: account.email
+        })
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        // Restore item on hard failure
+        setItems((cur) => [item, ...cur]);
+        setApiError(data.error || "Delete failed — item restored");
+      }
+    } catch (err) {
+      // Restore item on network error
+      setItems((cur) => [item, ...cur]);
+      setApiError("Network error — delete failed");
+    }
   }
 
   function toggleConnection(id: string) {
@@ -533,6 +748,32 @@ export function ProductivityHub() {
 
   return (
     <div className="min-h-screen bg-canvas text-text">
+      {/* ── API error toast ── */}
+      <AnimatePresence>
+        {apiError && (
+          <motion.div
+            key="api-error"
+            initial={{ opacity: 0, y: -40 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -40 }}
+            transition={fast}
+            className="fixed top-4 left-1/2 z-50 -translate-x-1/2"
+          >
+            <div className="flex items-center gap-3 rounded-[4px] border border-danger bg-surface px-4 py-2.5 shadow-lg">
+              <span className="text-sm text-danger">{apiError}</span>
+              <button
+                type="button"
+                onClick={() => setApiError(null)}
+                className="text-text-secondary hover:text-text"
+                aria-label="Dismiss error"
+              >
+                <CloseIcon />
+              </button>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* ── Top bar ── */}
       <motion.header
         initial={{ opacity: 0, y: -8 }}
@@ -556,6 +797,23 @@ export function ProductivityHub() {
               aria-label="Toggle theme"
             >
               {theme === "light" ? <MoonIcon /> : <SunIcon />}
+            </button>
+            {/* AI button */}
+            <button
+              type="button"
+              onClick={() => {
+                const opening = !aiPanelOpen;
+                setAiPanelOpen(opening);
+                if (opening && !aiContent) fetchAi(aiMode);
+              }}
+              className={cn(
+                "flex items-center gap-1.5 rounded-[3px] border px-3 py-1.5 text-sm font-medium transition-colors",
+                aiPanelOpen
+                  ? "border-accent bg-accent-bg text-accent"
+                  : "border-rule text-text-secondary hover:bg-elevated hover:text-text"
+              )}
+            >
+              <span className="text-base leading-none">✦</span> AI
             </button>
             <button
               type="button"
@@ -766,6 +1024,77 @@ export function ProductivityHub() {
                 </div>
               </div>
 
+              {/* AI Panel */}
+              <AnimatePresence>
+                {aiPanelOpen && (
+                  <motion.div
+                    key="ai-panel"
+                    initial={{ opacity: 0, height: 0 }}
+                    animate={{ opacity: 1, height: "auto" }}
+                    exit={{ opacity: 0, height: 0 }}
+                    transition={{ duration: 0.18, ease: "easeOut" }}
+                    className="overflow-hidden"
+                  >
+                    <div className="mb-4 border border-rule bg-surface">
+                      {/* AI panel header */}
+                      <div className="flex items-center justify-between border-b border-rule px-4 py-3">
+                        <div className="flex items-center gap-1">
+                          <span className="text-accent mr-1">✦</span>
+                          {(["briefing", "overdue-recovery"] as const).map((m) => (
+                            <button
+                              key={m}
+                              type="button"
+                              onClick={() => {
+                                setAiMode(m);
+                                setAiContent("");
+                                fetchAi(m);
+                              }}
+                              className={cn(
+                                "rounded-[2px] px-2.5 py-1 text-xs font-medium transition-colors",
+                                aiMode === m ? "bg-accent text-white" : "text-text-secondary hover:bg-elevated hover:text-text"
+                              )}
+                            >
+                              {m === "briefing" ? "Today's Briefing" : "Overdue Recovery"}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => { setAiContent(""); fetchAi(aiMode); }}
+                            disabled={aiLoading}
+                            className="mono text-[10px] text-text-secondary hover:text-text disabled:opacity-40 transition-opacity"
+                          >
+                            {aiLoading ? "thinking…" : "↻ refresh"}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setAiPanelOpen(false)}
+                            className="flex h-6 w-6 items-center justify-center rounded-[2px] text-text-secondary hover:bg-elevated hover:text-text transition-colors"
+                          >
+                            <CloseIcon />
+                          </button>
+                        </div>
+                      </div>
+                      {/* AI content */}
+                      <div className="px-4 py-4 min-h-[80px]">
+                        {aiLoading && !aiContent ? (
+                          <div className="space-y-2">
+                            {["w-3/4", "w-full", "w-5/6", "w-2/3"].map((w, i) => (
+                              <div key={i} className={`h-3 rounded-[2px] bg-elevated animate-pulse ${w}`} />
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="prose-sm text-sm leading-relaxed text-text whitespace-pre-wrap">
+                            {aiContent || <span className="text-text-secondary mono text-xs">Loading…</span>}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
               {/* Items list / Calendar grids */}
               <div className="mt-4">
                 {view === "settings" ? (
@@ -802,9 +1131,17 @@ export function ProductivityHub() {
                               status={resolveStatus(item)}
                               account={account}
                               onEdit={() => openEditItem(item)}
-                              onDelete={() => deleteItem(item.id)}
+                              onDelete={() => setDeleteConfirmId(item.id)}
                               onComplete={() => completeItem(item.id)}
                               onReschedule={() => rescheduleItem(item.id)}
+                              onAiTip={() => {
+                                if (taskTipId === item.id) { setTaskTipId(null); return; }
+                                setTaskTipId(item.id);
+                                if (!taskTipContent[item.id]) fetchAi("task-tips", item.id);
+                              }}
+                              aiTipOpen={taskTipId === item.id}
+                              aiTipContent={taskTipContent[item.id] || ""}
+                              aiTipLoading={!!taskTipLoading[item.id]}
                             />
                           );
                         })}
@@ -993,16 +1330,93 @@ export function ProductivityHub() {
                   <button
                     type="button"
                     onClick={saveItem}
-                    disabled={!!saveDisabled || isPending || creating}
+                    disabled={!!saveDisabled || isPending || creating || updating}
                     className="rounded-[3px] bg-accent px-5 py-2 text-sm font-medium text-white transition-opacity hover:opacity-85 disabled:cursor-not-allowed disabled:opacity-40"
                   >
-                    {creating ? "Saving…" : editingId ? "Save" : "Create"}
+                    {creating ? "Creating…" : updating ? "Updating…" : editingId ? "Save changes" : "Create"}
                   </button>
                 </div>
               </div>
             </motion.aside>
           </Fragment>
         )}
+      </AnimatePresence>
+
+      {/* ════ DELETE CONFIRMATION ════ */}
+      <AnimatePresence>
+        {deleteConfirmId && (() => {
+          const target = items.find((i) => i.id === deleteConfirmId);
+          return (
+            <Fragment>
+              {/* Backdrop */}
+              <motion.div
+                key="del-backdrop"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={fast}
+                onClick={() => setDeleteConfirmId(null)}
+                className="fixed inset-0 z-30 bg-[rgba(0,0,0,0.45)]"
+              />
+              {/* Dialog */}
+              <motion.div
+                key="del-dialog"
+                initial={{ opacity: 0, scale: 0.96, y: 8 }}
+                animate={{ opacity: 1, scale: 1, y: 0 }}
+                exit={{ opacity: 0, scale: 0.96, y: 8 }}
+                transition={{ duration: 0.14, ease: "easeOut" }}
+                className="fixed left-1/2 top-1/2 z-40 w-full max-w-sm -translate-x-1/2 -translate-y-1/2 border border-rule bg-surface shadow-xl"
+              >
+                {/* Header */}
+                <div className="flex items-center justify-between border-b border-rule px-5 py-4">
+                  <p className="mono text-text-secondary">
+                    Delete · {target?.kind === "event" ? "Event" : "Task"}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setDeleteConfirmId(null)}
+                    className="flex h-8 w-8 items-center justify-center rounded-[2px] text-text-secondary transition-colors hover:bg-elevated hover:text-text"
+                    aria-label="Cancel"
+                  >
+                    <CloseIcon />
+                  </button>
+                </div>
+
+                {/* Body */}
+                <div className="px-5 py-5 space-y-1">
+                  <p className="text-sm font-medium leading-snug">
+                    {target?.title || "This item"}
+                  </p>
+                  <p className="text-xs text-text-secondary">
+                    This will permanently remove the {target?.kind ?? "item"} from your account.
+                    This action cannot be undone.
+                  </p>
+                </div>
+
+                {/* Footer */}
+                <div className="flex items-center justify-end gap-2 border-t border-rule px-5 py-4">
+                  <button
+                    type="button"
+                    onClick={() => setDeleteConfirmId(null)}
+                    className="rounded-[3px] border border-rule px-4 py-2 text-sm font-medium text-text transition-colors hover:bg-elevated"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      deleteItem(deleteConfirmId);
+                      setDeleteConfirmId(null);
+                    }}
+                    className="rounded-[3px] bg-danger px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-85"
+                  >
+                    Delete
+                  </button>
+                </div>
+              </motion.div>
+            </Fragment>
+          );
+        })()}
       </AnimatePresence>
     </div>
   );
@@ -1077,7 +1491,11 @@ function ItemRow({
   onEdit,
   onDelete,
   onComplete,
-  onReschedule
+  onReschedule,
+  onAiTip,
+  aiTipOpen,
+  aiTipContent,
+  aiTipLoading
 }: {
   item: UnifiedItem;
   status: ItemStatus;
@@ -1086,6 +1504,10 @@ function ItemRow({
   onDelete: () => void;
   onComplete: () => void;
   onReschedule: () => void;
+  onAiTip: () => void;
+  aiTipOpen: boolean;
+  aiTipContent: string;
+  aiTipLoading: boolean;
 }) {
   const moment = parseISO(getItemMoment(item));
   const provider = providerMeta[item.provider];
@@ -1139,8 +1561,21 @@ function ItemRow({
           </div>
         </div>
 
-        {/* Action links */}
+        {/* Action links — desktop */}
         <div className="hidden shrink-0 items-center gap-1 text-xs text-text-secondary lg:flex opacity-0 group-hover:opacity-100 transition-opacity">
+          {item.kind === "task" && (
+            <button
+              type="button"
+              onClick={onAiTip}
+              title="AI tips"
+              className={cn(
+                "rounded-[2px] px-2 py-1 transition-colors font-medium",
+                aiTipOpen ? "bg-accent-bg text-accent" : "hover:bg-elevated hover:text-text"
+              )}
+            >
+              ✦
+            </button>
+          )}
           <ActionLink onClick={onEdit}>Edit</ActionLink>
           {item.kind === "task" && status !== "completed" && (
             <ActionLink onClick={onComplete}>Done</ActionLink>
@@ -1153,6 +1588,18 @@ function ItemRow({
 
         {/* Mobile actions */}
         <div className="flex shrink-0 items-center gap-1 text-xs text-text-secondary lg:hidden">
+          {item.kind === "task" && (
+            <button
+              type="button"
+              onClick={onAiTip}
+              className={cn(
+                "rounded-[2px] px-2 py-1 transition-colors",
+                aiTipOpen ? "bg-accent-bg text-accent" : "hover:bg-elevated hover:text-text"
+              )}
+            >
+              ✦
+            </button>
+          )}
           <ActionLink onClick={onEdit}>Edit</ActionLink>
           {item.kind === "task" && status !== "completed" && (
             <ActionLink onClick={onComplete}>Done</ActionLink>
@@ -1163,6 +1610,35 @@ function ItemRow({
           <ActionLink onClick={onDelete} danger>Del</ActionLink>
         </div>
       </div>
+
+      {/* Inline AI tip panel */}
+      <AnimatePresence>
+        {aiTipOpen && (
+          <motion.div
+            key="ai-tip"
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: "auto" }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={{ duration: 0.14, ease: "easeOut" }}
+            className="overflow-hidden border-t border-rule"
+          >
+            <div className="px-5 py-3 bg-elevated">
+              <p className="mono text-[10px] text-accent mb-2">✦ AI Task Tips</p>
+              {aiTipLoading && !aiTipContent ? (
+                <div className="space-y-1.5">
+                  {["w-2/3", "w-full", "w-4/5"].map((w, i) => (
+                    <div key={i} className={`h-2.5 rounded-[2px] bg-rule animate-pulse ${w}`} />
+                  ))}
+                </div>
+              ) : (
+                <div className="text-xs leading-relaxed text-text whitespace-pre-wrap">
+                  {aiTipContent || "Loading tips…"}
+                </div>
+              )}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </motion.article>
   );
 }

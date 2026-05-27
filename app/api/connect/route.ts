@@ -64,7 +64,8 @@ export async function POST(request: Request) {
 
     console.log(`Initiating Composio connection for ${email} [${toolkitSlug}] using Auth Config ID ${authConfigIdToUse}`);
     const connectionRequest = await composio.connectedAccounts.link(email, authConfigIdToUse, {
-      callbackUrl
+      callbackUrl,
+      allowMultiple: true
     });
 
     if (!connectionRequest.redirectUrl) {
