@@ -1,0 +1,116 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=DM+Mono:wght@400;500&display=swap');
+
+/* ─── Light mode: Linen Sand & Pine Green ─── */
+:root {
+  color-scheme: light;
+  --canvas: #FAF6F0;
+  --surface: #FFFFFF;
+  --elevated: #F2EDE4;
+  --rule: #E3DDD3;
+  --text: #181816;
+  --text-secondary: #6E6E66;
+  --accent: #1B3B2B;
+  --accent-bg: #E6EFEA;
+  --danger: #9B2C2C;
+  --danger-bg: #FDF2F2;
+  --done: #1A5F3B;
+  --done-bg: #ECFDF5;
+}
+
+/* ─── Dark mode: Midnight Slate & Coral Rust ─── */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas: #0D1113;
+  --surface: #13181C;
+  --elevated: #1A2126;
+  --rule: #252D33;
+  --text: #ECEFF1;
+  --text-secondary: #788B96;
+  --accent: #E57373;
+  --accent-bg: #3D2424;
+  --danger: #EF5350;
+  --danger-bg: #2B1818;
+  --done: #66BB6A;
+  --done-bg: #152618;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  min-height: 100%;
+  background: var(--canvas);
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  color: var(--text);
+  background: transparent;
+  font-family: 'DM Sans', 'Segoe UI', system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  line-height: 1.5;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+::selection {
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+
+/* ─── Utility: monospaced labels ─── */
+.mono {
+  font-family: 'DM Mono', 'Consolas', monospace;
+  font-size: 0.6875rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+/* ─── Component layer ─── */
+@layer components {
+  .field {
+    width: 100%;
+    border-radius: 3px;
+    border: 1px solid var(--rule);
+    background: var(--surface);
+    color: var(--text);
+    padding: 0.625rem 0.75rem;
+    font-size: 0.875rem;
+    outline: none;
+    transition: border-color 120ms ease;
+  }
+
+  .field:focus {
+    border-color: var(--accent);
+    box-shadow: 0 1px 0 0 var(--accent);
+  }
+
+  .field::placeholder {
+    color: var(--text-secondary);
+  }
+
+  .field:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  /* Flat hairline rule */
+  .hr {
+    height: 1px;
+    background: var(--rule);
+    border: none;
+    margin: 0;
+  }
+}
